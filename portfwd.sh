@@ -50,7 +50,7 @@ COMMENT_OK=0
 MODULES_LOADED=0
 PKG=""
 SELF=$(readlink -f "$0" 2>/dev/null || echo "$0")
-CONF_HEAD='# 本地端口  落地IP  落地端口   —— 由 portfwd.sh 维护，可手工编辑后执行 portfwd.sh apply'
+CONF_HEAD='# 本地端口  落地IP  落地端口   —— 由 portfwd 维护，可手工编辑后执行 portfwd apply'
 
 # -----------------------------------------------------------------------------
 # 输出
@@ -117,6 +117,8 @@ escalate_if_needed() {
 	if is_real_script; then
 		if command -v sudo >/dev/null 2>&1; then
 			info "需要 root，正在通过 sudo 重新执行 ..."
+			# main 已消费全局 -y；显式传给重跑的脚本，避免重新等待确认。
+			[ "$ASSUME_YES" = 1 ] && set -- -y "$@"
 			exec sudo sh "$SELF" "$@"
 		fi
 		if [ $# -eq 0 ] && command -v su >/dev/null 2>&1 && [ -t 0 ]; then
@@ -503,7 +505,7 @@ ensure_tty() {
 请先把脚本下载再运行，例如：
     wget -qO /tmp/portfwd.sh <脚本地址> && sh /tmp/portfwd.sh
 或直接带参数运行（无需交互）：
-    sh portfwd.sh add -l 10888 -r 1.2.3.4 -p 443 -y"
+    sh /tmp/portfwd.sh add -l 10888 -r 1.2.3.4 -p 443 -y"
 }
 
 ask() { # $1=提示  $2=默认值；结果放 ANSWER
@@ -651,7 +653,7 @@ persist() {
 			ok "规则已保存，重启自动恢复"
 		else
 			warn "脚本没能装到 /usr/local/sbin/portfwd，跳过开机自启"
-			warn "如需重启后仍生效，请把它放到固定路径后执行：portfwd.sh save"
+			warn "请先将脚本下载为 /tmp/portfwd.sh，再执行 sh /tmp/portfwd.sh 重新完成配置以安装自启"
 		fi
 	elif command -v rc-update >/dev/null 2>&1 && [ -d /run/openrc ]; then
 		rc-update add iptables default >/dev/null 2>&1
@@ -994,7 +996,7 @@ remind() {
 	out "      或直接放行你打算给客户端用的那个外网端口"
 	out ""
 	out " 2) 本机若开了防火墙，放行端口（上面已自动放行则忽略）："
-	out "      portfwd.sh open-port ${W_L}"
+	out "      portfwd open-port ${W_L}"
 	out "    （本机 iptables INPUT 默认 ACCEPT 时可不做）"
 	out ""
 	out " 3) 客户端参数："
@@ -1003,8 +1005,8 @@ remind() {
 	out "            例：路由器把 443 → ${W_L}，客户端就填 443"
 	out "      其余参数不变"
 	out ""
-	out " 验证： portfwd.sh test"
-	out " 查看： portfwd.sh list"
+	out " 验证： portfwd test"
+	out " 查看： portfwd list"
 	out "=============================================================="
 }
 
@@ -1039,7 +1041,7 @@ cmd_add() {
 			add_l=${1%%=*}; _eq=${1#*=}; add_r=${_eq%:*}; add_p=${_eq##*:}
 			shift
 			;;
-		*) die "未知参数: $1（看下 portfwd.sh help）" ;;
+		*) die "未知参数: $1（看下 portfwd help）" ;;
 		esac
 	done
 
@@ -1153,7 +1155,7 @@ cmd_probe() {
 }
 
 cmd_rm() {
-	[ $# -gt 0 ] || die "用法: portfwd.sh rm <本地端口> [本地端口...]"
+	[ $# -gt 0 ] || die "用法: portfwd rm <本地端口> [本地端口...]"
 	need_root
 	ensure_iptables
 	probe_comment
@@ -1278,12 +1280,12 @@ EOF
 	else
 		echo "  (没有配置)"
 	fi
-	[ "$bad" = "0" ] || die "存在不完整的规则，执行 portfwd.sh apply 修复"
+	[ "$bad" = "0" ] || die "存在不完整的规则，执行 portfwd apply 修复"
 	return 0
 }
 
 cmd_open_port() {
-	[ $# -gt 0 ] || die "用法: portfwd.sh open-port <端口> [端口...]"
+	[ $# -gt 0 ] || die "用法: portfwd open-port <端口> [端口...]"
 	need_root
 	ensure_iptables
 	probe_comment
@@ -1295,48 +1297,208 @@ cmd_open_port() {
 	return 0
 }
 
-cmd_uninstall() {
-	need_root
-	ensure_iptables
-	probe_comment
-	echo "将删除：所有 portfwd 规则、$CONF、开机自启配置、/usr/local/sbin/portfwd"
-	confirm "确定卸载？" || die "已取消"
-	del_tagged nat:PREROUTING nat:POSTROUTING filter:INPUT filter:FORWARD
-	if [ -f /etc/systemd/system/portfwd.service ]; then
-		systemctl disable portfwd.service >/dev/null 2>&1
-		rm -f /etc/systemd/system/portfwd.service
-		systemctl daemon-reload >/dev/null 2>&1
-		ok "已移除 systemd 服务"
+# 仅解析 iptables -S 的参数边界，不执行规则文本；他人注释里的 --comment 不是选项。
+uninstall_rule_owned() {
+	_uo_text="$1 "; _uo_token=; _uo_quote=; _uo_escape=
+	_uo_started=0; _uo_option=1; _uo_expect=0; _uo_result=1
+	_uo_sq="'"; _uo_dq='"'; _uo_bs='\'
+	while [ -n "$_uo_text" ]; do
+		_uo_char=${_uo_text%"${_uo_text#?}"}; _uo_text=${_uo_text#?}
+		if [ -n "$_uo_escape" ]; then
+			case "$_uo_escape:$_uo_char" in
+			double:*)
+				case "$_uo_char" in
+				"$_uo_dq" | "$_uo_bs") _uo_token=$_uo_token$_uo_char ;;
+				*) _uo_token=$_uo_token$_uo_bs$_uo_char ;;
+				esac ;;
+			*) _uo_token=$_uo_token$_uo_char ;;
+			esac
+			_uo_escape=
+			continue
+		fi
+		case "$_uo_quote" in
+		"$_uo_sq")
+			if [ "$_uo_char" = "$_uo_sq" ]; then _uo_quote=; else _uo_token=$_uo_token$_uo_char; fi ;;
+		"$_uo_dq")
+			case "$_uo_char" in
+			"$_uo_dq") _uo_quote= ;;
+			"$_uo_bs") _uo_escape=double ;;
+			*) _uo_token=$_uo_token$_uo_char ;;
+			esac ;;
+		*)
+			case "$_uo_char" in
+			" " | "	")
+				if [ "$_uo_started" = 1 ]; then
+					if [ "$_uo_expect" = 1 ]; then
+						case "$_uo_token" in portfwd:*) _uo_result=0 ;; esac
+						_uo_expect=0
+					elif [ "$_uo_option" = 1 ] && [ "$_uo_token" = --comment ]; then
+						_uo_expect=1
+					fi
+				fi
+				_uo_token=; _uo_started=0; _uo_option=1 ;;
+			"$_uo_sq" | "$_uo_dq") _uo_quote=$_uo_char; _uo_started=1; _uo_option=0 ;;
+			"$_uo_bs") _uo_escape=bare; _uo_started=1; _uo_option=0 ;;
+			*) _uo_token=$_uo_token$_uo_char; _uo_started=1 ;;
+			esac ;;
+		esac
+	done
+	[ -z "$_uo_quote" ] && [ -z "$_uo_escape" ] && [ "$_uo_expect" = 0 ] || return 1
+	return "$_uo_result"
+}
+
+# 卸载专用：不安装依赖、不加载模块；逐链检查失败，不影响 apply 的规则引擎。
+uninstall_active_rules() {
+	if ! command -v "$IPT" >/dev/null 2>&1; then
+		warn "未找到 iptables 可执行文件（$IPT）；活动规则未清理，可能有残留"
+		return 1
 	fi
-	rm -f "$CONF" "$OPEN_FILE" /etc/local.d/portfwd.start /usr/local/sbin/portfwd /etc/sysctl.d/99-portfwd.conf
+	_ur_status=0
+	for _ur_spec in nat:PREROUTING nat:POSTROUTING filter:INPUT filter:FORWARD; do
+		_ur_table=${_ur_spec%%:*}; _ur_chain=${_ur_spec#*:}; _ur_count=0
+		while :; do
+			if _ur_rules=$("$IPT" -t "$_ur_table" -S "$_ur_chain" 2>/dev/null); then :; else
+				_ur_code=$?
+				warn "无法读取 $_ur_table/$_ur_chain 活动规则（状态 $_ur_code），可能有残留"
+				_ur_status=1
+				break
+			fi
+			_ur_number=0; _ur_delete=
+			while IFS= read -r _ur_line; do
+				case "$_ur_line" in
+				"-A "*)
+					_ur_number=$((_ur_number + 1))
+					if uninstall_rule_owned "$_ur_line"; then _ur_delete=$_ur_number; break; fi
+					;;
+				esac
+			done <<EOF
+$_ur_rules
+EOF
+			[ -n "$_ur_delete" ] || break
+			_ur_count=$((_ur_count + 1))
+			if [ "$_ur_count" -gt 300 ]; then
+				warn "$_ur_table/$_ur_chain 超出单次清理上限，可能有残留"
+				_ur_status=1
+				break
+			fi
+			if "$IPT" -t "$_ur_table" -D "$_ur_chain" "$_ur_delete" >/dev/null 2>&1; then :; else
+				_ur_code=$?
+				warn "删除 $_ur_table/$_ur_chain 规则 $_ur_delete 失败（状态 $_ur_code），可能有残留"
+				_ur_status=1
+				break
+			fi
+		done
+	done
+	return "$_ur_status"
+}
+
+# 只刷新已存在的保存机制；不调用会复制脚本、启用自启的 persist()。
+uninstall_save_rules() {
+	_us_status=0; _us_raw_ok=1
 	if command -v iptables-save >/dev/null 2>&1; then
-		mkdir -p /etc/iptables
-		iptables-save >/etc/iptables/rules-save 2>/dev/null
+		if ! mkdir -p /etc/iptables; then
+			warn "无法创建规则快照目录，持久化可能有残留"; _us_status=1; _us_raw_ok=0
+		elif ! command -v mktemp >/dev/null 2>&1; then
+			warn "缺少 mktemp，无法安全保存快照；保留旧快照"; _us_status=1; _us_raw_ok=0
+		elif _us_tmp=$(mktemp /etc/iptables/.portfwd-uninstall.XXXXXX); then
+			if iptables-save >"$_us_tmp" 2>/dev/null; then
+				if ! mv "$_us_tmp" /etc/iptables/rules-save; then
+					warn "替换规则快照失败，持久化可能有残留"; _us_status=1; _us_raw_ok=0
+				fi
+			else
+				warn "保存规则快照失败；保留旧快照，持久化可能有残留"; _us_status=1; _us_raw_ok=0
+			fi
+			if [ -f "$_us_tmp" ] && ! rm -f "$_us_tmp"; then
+				warn "清理临时规则快照失败: $_us_tmp"; _us_status=1
+			fi
+		else
+			warn "创建随机临时快照失败；保留旧快照"; _us_status=1; _us_raw_ok=0
+		fi
+	elif [ -f /etc/iptables/rules-save ]; then
+		warn "缺少 iptables-save，无法更新旧快照，可能有残留"; _us_status=1; _us_raw_ok=0
 	fi
-	ok "已卸载（ip_forward 保持开启，如需关闭: sysctl -w net.ipv4.ip_forward=0）"
+	if [ -x /etc/init.d/iptables ]; then
+		if [ "$_us_raw_ok" != 1 ]; then
+			warn "跳过 OpenRC iptables save，以保留上述失败前的旧快照"; _us_status=1
+		elif ! /etc/init.d/iptables save >/dev/null 2>&1; then
+			warn "OpenRC iptables save 失败，持久化规则可能有残留"; _us_status=1
+		fi
+	fi
+	if command -v netfilter-persistent >/dev/null 2>&1; then
+		if ! netfilter-persistent save >/dev/null 2>&1; then
+			warn "netfilter-persistent save 失败，持久化规则可能有残留"; _us_status=1
+		fi
+	fi
+	return "$_us_status"
+}
+
+cmd_uninstall() {
+	while [ $# -gt 0 ]; do
+		case "$1" in
+		-y | --yes) ASSUME_YES=1; shift ;;
+		*) die "未知卸载参数: $1（用法: portfwd uninstall [-y|--yes]）" ;;
+		esac
+	done
+	need_root
+	echo "将删除：comment 值以 portfwd: 开头的规则、$CONF、开机自启配置、/usr/local/sbin/portfwd"
+	confirm "确定卸载？" || die "已取消"
+	_un_status=0; _un_rules_ok=0
+	if uninstall_active_rules; then _un_rules_ok=1; else _un_status=1; fi
+	if [ -f /etc/systemd/system/portfwd.service ]; then
+		if ! systemctl disable portfwd.service >/dev/null 2>&1; then
+			warn "禁用 portfwd.service 失败，自启可能有残留"; _un_status=1
+		fi
+		if ! rm -f /etc/systemd/system/portfwd.service; then
+			warn "删除 portfwd.service 文件失败"; _un_status=1
+		fi
+		if ! systemctl daemon-reload >/dev/null 2>&1; then
+			warn "systemd daemon-reload 失败，自启状态可能有残留"; _un_status=1
+		fi
+	fi
+	if ! rm -f "$CONF" "$OPEN_FILE" /etc/local.d/portfwd.start /usr/local/sbin/portfwd /etc/sysctl.d/99-portfwd.conf; then
+		warn "部分本地文件删除失败，可能有残留"; _un_status=1
+	fi
+	# 规则清理失败时，绝不把仍含残留的运行规则覆盖进持久化快照。
+	if [ "$_un_rules_ok" = 1 ]; then
+		if ! uninstall_save_rules; then _un_status=1; fi
+	fi
+	if [ "$_un_status" != 0 ]; then
+		warn "卸载未完成：可能存在规则、自启或持久化残留，请处理以上错误后重试"
+		return 1
+	fi
+	ok "已卸载（未更改共享 ip_forward 设置）"
 	return 0
 }
 
 usage() {
 	cat <<'EOF'
-portfwd.sh —— 端口转发一键配置（转发机 → 落地机）
+portfwd —— 端口转发一键配置（转发机 → 落地机）
+
+已安装入口：portfwd；PATH 未包含安装目录时用 /usr/local/sbin/portfwd。
+下载文件入口：sh /tmp/portfwd.sh <命令> [参数]，不要求先安装。
 
 不带参数 = 向导模式（先测线路质量，再配置）：
-    portfwd.sh
+    portfwd
 
 带参数（适合脚本/批量）：
-    portfwd.sh add -l 10888 -r 1.2.3.4 -p 443 -y
-    portfwd.sh 10888 1.2.3.4 443
+    portfwd add -l 10888 -r 1.2.3.4 -p 443 -y
+    portfwd 10888 1.2.3.4 443
 
 其它命令：
-    portfwd.sh probe 1.2.3.4     只测线路质量（ping/丢包），不写任何规则
-    portfwd.sh list                     查看映射与规则
-    portfwd.sh test                     自检（规则 + 落地机 ping/TCP）
-    portfwd.sh rm 10888                 删除一条映射
-    portfwd.sh apply                    按 /etc/portfwd.conf 重放（开机用）
-    portfwd.sh open-port 10888          本机防火墙放行该端口
-    portfwd.sh uninstall                彻底卸载
-    portfwd.sh help                     本帮助
+    portfwd probe 1.2.3.4               只测线路质量（ping/丢包），不写任何规则
+    portfwd list                        查看映射与规则
+    portfwd test                        自检（规则 + 落地机 ping/TCP）
+    portfwd rm 10888                    删除一条映射
+    portfwd apply                       按 /etc/portfwd.conf 重放（开机用）
+    portfwd open-port 10888             本机防火墙放行该端口
+    portfwd uninstall                   确认后卸载
+    portfwd uninstall -y                无人值守卸载（也支持 --yes）
+    portfwd remove --yes                卸载别名
+    portfwd help                        本帮助
+
+下载文件卸载：sh /tmp/portfwd.sh uninstall [-y|--yes]。
+旧版 -y 修复需重新下载含修复的新文件；旧版可用 /usr/local/sbin/portfwd uninstall 手动确认。
+卸载遇到规则或保存错误会报告残留并返回非零；无法确认所有权的无标记旧规则不删除。
 
 参数：
     -l, --local-port    转发机本地 NAT 端口
@@ -1359,12 +1521,12 @@ main() {
 		return 0
 		;;
 	-v | --version)
-		echo "portfwd.sh $VERSION"
+		echo "portfwd $VERSION"
 		return 0
 		;;
 	esac
 
-	# 全局开关放最前面，任何子命令都能用：portfwd.sh -y 10888 1.2.3.4 443
+	# 全局开关放最前面，任何子命令都能用：portfwd -y 10888 1.2.3.4 443
 	while [ $# -gt 0 ]; do
 		case "$1" in
 		-y | --yes) ASSUME_YES=1; shift ;;
@@ -1389,7 +1551,7 @@ main() {
 	# dash（Ubuntu/Debian 的 /bin/sh）会因此直接退出整个脚本，表现为「无任何输出」
 	'' | wizard) wizard ;;
 	help | -h | --help) usage ;;
-	-v | --version) echo "portfwd.sh $VERSION" ;;
+	-v | --version) echo "portfwd $VERSION" ;;
 	add) shift; cmd_add "$@" ;;
 	probe | ping) shift; cmd_probe "$@" ;;
 	rm | del | delete) shift; cmd_rm "$@" ;;
@@ -1398,9 +1560,9 @@ main() {
 	boot) cmd_boot ;;
 	test | check) cmd_test ;;
 	open-port | open) shift; cmd_open_port "$@" ;;
-	uninstall | remove) cmd_uninstall ;;
+	uninstall | remove) shift; cmd_uninstall "$@" ;;
 	-[lrp]* | --*) cmd_add "$@" ;;
-	*[!0-9]*) die "未知命令: $_cmd（执行 portfwd.sh help 查看用法）" ;;
+	*[!0-9]*) die "未知命令: $_cmd（执行 portfwd help 查看用法）" ;;
 	*) cmd_add_pos "$@" ;;
 	esac
 }
