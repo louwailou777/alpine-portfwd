@@ -12,6 +12,7 @@
 - **自动放行 FORWARD**：同时写入转发放行规则，ufw 默认 `routed: deny` 时也能正常转发
 - **线路预检**：配置前统计延迟与丢包，按阈值输出可用性结论
 - **持久化**：systemd 服务或 OpenRC 钩子，重启自动恢复
+- **IPv4 域名目标**：配置保留裸域名，新增、重放与开机时解析；整批预检失败保留旧转发规则
 - **多发行版**：Alpine、Debian、Ubuntu 及同类系统
 - **精简系统适配**：自动补齐依赖、加载内核模块、回退 iptables 后端
 - **纯 POSIX sh**：兼容 dash 与 busybox ash，不依赖 bash 扩展
@@ -22,6 +23,7 @@
 - Alpine（OpenRC）、Debian 12+、Ubuntu 22.04+（systemd）
 - 无需预装依赖：iptables、ping、基础命令缺失时按 `apk` / `apt` / `dnf` / `yum` / `microdnf` / `opkg` 自动安装
 - 内核需支持 nat 表；容器另需 `NET_ADMIN` / `NET_RAW` 能力
+- 使用域名另需 `timeout` 与 `getent` 或 `nslookup`（常见系统由 coreutils/libc 或 BusyBox 提供）。缺失时明确报错，不删除旧规则；纯 IPv4 不依赖这些解析工具。
 
 ## 快速开始
 
@@ -90,7 +92,7 @@ sh /tmp/portfwd.sh
 | 参数 | 说明 |
 | --- | --- |
 | `-l, --local-port` | 本机 NAT 端口 |
-| `-r, --remote-ip` | 落地机 IP |
+| `-r, --remote-ip` | 落地机 IPv4 或裸域名（保留原参数名以兼容旧命令） |
 | `-p, --remote-port` | 落地机端口（无默认值，无人值守时必须指定） |
 | `-y, --yes` | 跳过确认 |
 | `-q, --quiet` | 静默模式 |
@@ -103,15 +105,28 @@ sh /tmp/portfwd.sh
 portfwd -y -l 10888 -r 1.2.3.4 -p 8443
 portfwd 10888 1.2.3.4 8443
 portfwd 10888 1.2.3.4 8443 10889 1.2.3.4 8080
+portfwd -y --no-probe -l 10888 -r edge.example.com -p 443
 ```
+
+## 域名目标（基础版，v1.3.0）
+
+- 填写 `edge.example.com` 这样的**裸域名**，端口单独填写。不接受 `https://...`、路径、`域名:端口`、IPv6 或仅有 AAAA 记录的目标；国际化域名请先转为 ASCII/Punycode。
+- `/etc/portfwd.conf` 保留原域名，不替换成固定 IP。每次新增/覆盖映射、`portfwd apply` 和 `portfwd boot`，都会重新解析当前 IPv4；多个 A 记录取解析器返回的第一个合法 IPv4，不做轮询或负载均衡。
+- **先校验并解析整批配置，再删除旧转发规则**；同一轮所有规则及写后校验复用同一份 IPv4 快照，同名目标本轮只解析一次。DNS 失败、超时、无 IPv4 或配置格式错误时非零退出，并保留当前转发规则；新增/覆盖预检失败也不保存坏配置。
+- 每次解析器调用最多等待 5 秒，终止宽限 1 秒。依次尝试 `getent ahostsv4`、`getent hosts`、`nslookup` 中可用的方式；不把 DNS 服务器地址误当作目标 IP。
+- **不自动追踪 DDNS**，不安装定时任务。运行中 DNS 地址变化后，执行 `portfwd apply` 或重启时更新规则；`portfwd test` 检查已安装的数值目标，不因 DNS 改变而把尚未更新的旧规则误判为缺失。已有连接可能继续使用 conntrack 中的旧目标，不强制断开连接。
+- systemd 自启依赖 `network-online.target`；请确保系统相应的网络就绪等待服务及 DNS 配置正确。OpenRC 的网络和 DNS 也应先就绪；开机解析失败时修复网络后手动 `portfwd apply`。本功能不新增后台重试服务。
+
+**仓库更新不会自动升级已安装脚本，`portfwd apply` 也不会下载新版本。** 已安装用户需要先更新 `/usr/local/sbin/portfwd`，再按新版本重放。本文示例中的 `edge.example.com` 需替换为自己的真实落地域名。
 
 ## 配置与持久化
 
-映射保存在 `/etc/portfwd.conf`，每行一条，格式为 `<本地端口> <落地IP> <落地端口>`：
+映射保存在 `/etc/portfwd.conf`，每行一条，格式为 `<本地端口> <落地IPv4或域名> <落地端口>`：
 
 ```
-# 本地端口  落地IP  落地端口
+# 本地端口  落地IPv4或域名  落地端口
 10888 1.2.3.4 8443
+10889 edge.example.com 443
 ```
 
 修改后执行 `portfwd apply` 生效。`portfwd open-port` 放行的端口记录在 `/etc/portfwd.open`，

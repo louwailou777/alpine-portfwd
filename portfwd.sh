@@ -39,7 +39,7 @@
 # 说明：下面出现的 "-j $target" 有意不加引号 —— iptables 的 target 需要拆成多个
 # 参数（例如 DNAT --to-destination 1.2.3.4:443），因此本文件忽略 SC2086。
 # shellcheck disable=SC2086
-VERSION="1.2.0"
+VERSION="1.3.0"
 
 CONF=${CONF:-/etc/portfwd.conf}
 OPEN_FILE=${OPEN_FILE:-/etc/portfwd.open}
@@ -50,7 +50,7 @@ COMMENT_OK=0
 MODULES_LOADED=0
 PKG=""
 SELF=$(readlink -f "$0" 2>/dev/null || echo "$0")
-CONF_HEAD='# 本地端口  落地IP  落地端口   —— 由 portfwd 维护，可手工编辑后执行 portfwd apply'
+CONF_HEAD='# 本地端口  落地IPv4或域名  落地端口   —— 由 portfwd 维护，可手工编辑后执行 portfwd apply'
 
 # -----------------------------------------------------------------------------
 # 输出
@@ -70,26 +70,126 @@ is_port() {
 }
 
 is_ipv4() {
+	case "$1" in '' | *[!0-9.]*) return 1 ;; esac
 	printf '%s\n' "$1" | awk -F'[.]' '
 		NF != 4 { exit 1 }
-		{ for (i = 1; i <= 4; i++) if ($i !~ /^[0-9]+$/ || $i + 0 > 255) exit 1 }
+		{ for (i = 1; i <= 4; i++) if ($i !~ /^[0-9]+$/ || length($i) > 3 || $i + 0 > 255) exit 1 }
 		{ exit 0 }'
 }
 
 is_hostname() {
 	case "$1" in '' | *[!0-9A-Za-z.-]*) return 1 ;; esac
 	case "$1" in -* | *. | .* | *..*) return 1 ;; esac
-	return 0
+	# 纯数字/点不能作为域名兜底，否则错误 IPv4 会被当作 DNS 名。
+	case "$1" in *[!0-9.]*) ;; *) return 1 ;; esac
+	printf '%s\n' "$1" | awk -F'[.]' '
+		length($0) > 253 { exit 1 }
+		{ for (i = 1; i <= NF; i++)
+			if (length($i) < 1 || length($i) > 63 || $i ~ /^-/ || $i ~ /-$/) exit 1 }
+		{ exit 0 }'
 }
 
 check_target() {
 	if is_ipv4 "$1"; then return 0; fi
-	if is_hostname "$1"; then
-		warn "目标 '$1' 不是 IPv4，将交给 iptables 解析域名（建议直接写 IP 更稳）"
-		return 0
-	fi
+	if is_hostname "$1"; then return 0; fi
 	die "落地机地址不合法: $1"
 }
+
+# 仅输出第一个合法 IPv4；nslookup 必须进入 Name: 答案区，不能误取 DNS 服务器地址。
+first_ipv4() { # getent | nslookup
+	awk -v mode="$1" '
+		function valid(s, a, n, i) {
+			n = split(s, a, ".")
+			if (n != 4) return 0
+			for (i = 1; i <= 4; i++)
+				if (a[i] !~ /^[0-9]+$/ || length(a[i]) > 3 || a[i] + 0 > 255) return 0
+			return 1
+		}
+		mode == "getent" { ip = $1 }
+		mode == "nslookup" {
+			if ($1 == "Server:") answer = 0
+			if ($1 == "Name:") answer = 1
+			ip = ""
+			if (answer && $1 == "Address:") ip = $2
+			if (answer && $1 == "Address" && $2 ~ /^[0-9]+:$/) ip = $3
+		}
+		valid(ip) {
+			split(ip, octet, ".")
+			printf "%d.%d.%d.%d\n", octet[1], octet[2], octet[3], octet[4]
+			exit
+		}'
+}
+
+# 子 shell 隔离临时变量；只在规则预检阶段调用，失败时不触碰当前规则。
+resolve_ipv4() (
+	check_target "$1"
+	if is_ipv4 "$1"; then printf '%s\n' "$1"; return 0; fi
+	command -v timeout >/dev/null 2>&1 || {
+		warn "解析域名 '$1' 需要 timeout（coreutils 或 BusyBox）；旧转发规则未更改"
+		return 1
+	}
+	ip=
+	if command -v getent >/dev/null 2>&1; then
+		for database in ahostsv4 hosts; do
+			if raw=$(timeout -k 1 5 getent "$database" "$1" 2>/dev/null); then
+				ip=$(printf '%s\n' "$raw" | first_ipv4 getent)
+				[ -z "$ip" ] || break
+			fi
+		done
+	fi
+	if [ -z "$ip" ] && command -v nslookup >/dev/null 2>&1; then
+		if raw=$(timeout -k 1 5 nslookup "$1" 2>/dev/null); then
+			ip=$(printf '%s\n' "$raw" | first_ipv4 nslookup)
+		fi
+	fi
+	if [ -z "$ip" ] || ! is_ipv4 "$ip"; then
+		warn "无法将域名 '$1' 解析为 IPv4（无 A 记录、DNS 失败或缺少 getent/nslookup）；旧转发规则未更改"
+		return 1
+	fi
+	printf '%s\n' "$ip"
+)
+
+# 从标准输入构建完整数值快照；同一目标本轮只解析一次，失败不输出半成品。
+resolve_entries() (
+	cache=; entries=
+	while read -r l host port tail || [ -n "${l:-}" ]; do
+		case "${l:-}" in '' | \#*) continue ;; esac
+		is_port "$l" && is_port "${port:-}" || { warn "映射端口不合法: $l $host $port"; return 1; }
+		case "${tail:-}" in '' | \#*) ;; *) warn "配置行包含多余字段: $l $host $port $tail"; return 1 ;; esac
+		check_target "$host"
+		key=$(printf '%s' "$host" | LC_ALL=C tr 'ABCDEFGHIJKLMNOPQRSTUVWXYZ' 'abcdefghijklmnopqrstuvwxyz') || return 1
+		ip=
+		while read -r cached_host cached_ip; do
+			if [ "$cached_host" = "$key" ]; then ip=$cached_ip; break; fi
+		done <<EOF
+$cache
+EOF
+		if [ -z "$ip" ]; then
+			ip=$(resolve_ipv4 "$host") || return 1
+			cache="$cache
+$key $ip"
+		fi
+		entries="$entries
+$l $ip $port"
+	done
+	printf '%s\n' "$entries"
+)
+
+# 在保存新增/覆盖配置之前预检合并结果，避免解析失败留下无法重放的配置。
+resolve_additions() (
+	[ $# -gt 0 ] && [ "$(( $# % 3 ))" -eq 0 ] || { warn "每条映射必须包含本地端口、IPv4或域名、落地端口"; return 1; }
+	candidate=
+	if [ -f "$CONF" ]; then candidate=$(cat "$CONF") || return 1; fi
+	while [ $# -gt 0 ]; do
+		is_port "$1" && is_port "$3" || { warn "映射端口不合法: $1 $2 $3"; return 1; }
+		check_target "$2"
+		candidate=$(printf '%s\n' "$candidate" | awk -v l="$1" '($1 "") != (l "")') || return 1
+		candidate="$candidate
+$1 $2 $3"
+		shift 3
+	done
+	printf '%s\n' "$candidate" | resolve_entries
+)
 
 # -----------------------------------------------------------------------------
 # 环境
@@ -392,8 +492,44 @@ verify_entry() { # L R P
 	return "$ve_bad"
 }
 
+# 域名检查读取已安装 DNAT 的数值地址，不拿最新 DNS 去误判仍有效的旧规则。
+current_target() ( # local-port configured-host remote-port
+	if is_ipv4 "$2"; then printf '%s\n' "$2"; return 0; fi
+	is_hostname "$2" || return 1
+	is_port "$1" && is_port "$3" || return 1
+	dump=$($IPT -t nat -S PREROUTING 2>/dev/null) || return 1
+	ip=$(printf '%s\n' "$dump" | awk -v l="$1" -v p="$3" -v comments="$COMMENT_OK" '
+		$1 == "-A" && $2 == "PREROUTING" {
+			proto = localport = dest = jump = tag = ""
+			for (i = 3; i < NF; i++) {
+				if ($i == "-p") proto = $(i + 1)
+				if ($i == "--dport") localport = $(i + 1)
+				if ($i == "--to-destination") dest = $(i + 1)
+				if ($i == "-j") jump = $(i + 1)
+				if ($i == "--comment") { tag = $(i + 1); gsub(/^["\047]|["\047]$/, "", tag) }
+			}
+			if (proto != "tcp" || localport != l || jump != "DNAT") next
+			n = split(dest, address, ":")
+			if (n != 2 || address[2] != p) next
+			if (comments == 1 && tag != "portfwd:dnat:tcp:" l ":" dest) next
+			print address[1]; exit
+		}')
+	is_ipv4 "$ip" || return 1
+	printf '%s\n' "$ip"
+)
+
 # 按 /etc/portfwd.conf 全量重放
 apply_all() {
+	aa_entries=
+	if [ -f "$CONF" ]; then
+		aa_entries=$(resolve_entries <"$CONF") || die "配置或 DNS 预检失败，未删除旧转发规则"
+	fi
+	apply_resolved "$aa_entries"
+}
+
+# 只接收 resolve_entries 的快照；写规则与随后的校验绝不再次查询 DNS。
+apply_resolved() {
+	aa_entries=$1
 	del_tagged
 	aa_n=0
 	while read -r aa_l aa_r aa_p _; do
@@ -402,7 +538,7 @@ apply_all() {
 		apply_entry "$aa_l" "$aa_r" "$aa_p"
 		aa_n=$((aa_n + 1))
 	done <<EOF
-$(conf_read)
+$aa_entries
 EOF
 
 	aa_bad=0
@@ -410,7 +546,7 @@ EOF
 		[ -n "${aa_l:-}" ] || continue
 		verify_entry "$aa_l" "$aa_r" "$aa_p" || aa_bad=1
 	done <<EOF
-$(conf_read)
+$aa_entries
 EOF
 	[ "$aa_bad" = "0" ] || die "有规则没铺上，请看上面的 [!] 提示"
 	ok "已写入 $aa_n 条映射（每条同时含 TCP 与 UDP）"
@@ -604,9 +740,8 @@ write_systemd_unit() {
 [Unit]
 Description=portfwd NAT forwarding rules
 Documentation=https://github.com/louwailou777/alpine-portfwd
-After=local-fs.target ufw.service
-Before=network.target
-Wants=network.target
+After=local-fs.target network-online.target ufw.service
+Wants=network-online.target
 
 [Service]
 Type=oneshot
@@ -930,8 +1065,9 @@ summary() {
 }
 
 commit() {
+	cm_entries=$(resolve_additions "$W_L" "$W_R" "$W_P") || die "配置或 DNS 预检失败，未保存映射、未删除旧转发规则"
 	conf_put "$W_L" "$W_R" "$W_P"
-	apply_all
+	apply_resolved "$cm_entries"
 	persist
 	maybe_open_port
 	remind
@@ -1108,6 +1244,7 @@ cmd_add_pos() { # [-y] [--no-probe] L R P [L R P ...]
 	PROBE_PORT=$3
 	probe_gate "$2"
 	bootstrap
+	ap_entries=$(resolve_additions "$@") || die "配置或 DNS 预检失败，未保存映射、未删除旧转发规则"
 	while [ $# -ge 3 ]; do
 		is_port "$1" || die "本地端口不合法: $1"
 		is_port "$3" || die "落地机端口不合法: $3"
@@ -1116,7 +1253,7 @@ cmd_add_pos() { # [-y] [--no-probe] L R P [L R P ...]
 		ok "已登记: 本地 $1 -> $2:$3"
 		shift 3
 	done
-	apply_all
+	apply_resolved "$ap_entries"
 	persist
 	W_L=$(conf_read | head -n 1 | awk '{ print $1 }')
 	W_R=$(conf_read | head -n 1 | awk '{ print $2 }')
@@ -1192,6 +1329,8 @@ cmd_apply() {
 # 刻意不还原整份 iptables-save 快照 —— 那会把 ufw / docker / fail2ban 等
 # 动态维护的 filter 链覆盖掉，反而搞坏系统网络。
 cmd_boot() {
+	# 先完成整批 DNS/配置预检与规则重放，再处理登记的 INPUT 端口。
+	cmd_apply -q
 	if [ -r "$OPEN_FILE" ]; then
 		while read -r bo_p; do
 			[ -n "$bo_p" ] || continue
@@ -1199,7 +1338,7 @@ cmd_boot() {
 			open_port_now "$bo_p"
 		done <"$OPEN_FILE"
 	fi
-	cmd_apply -q
+	return 0
 }
 
 cmd_list() {
@@ -1240,8 +1379,13 @@ cmd_test() {
 	if conf_read | grep -q .; then
 		while read -r ts_l ts_r ts_p _; do
 			[ -n "${ts_l:-}" ] || continue
-			if verify_entry "$ts_l" "$ts_r" "$ts_p"; then
-				echo "  [OK] 本机 $ts_l -> $ts_r:$ts_p"
+			if ! ts_ip=$(current_target "$ts_l" "$ts_r" "$ts_p"); then
+				warn "未找到 $ts_l -> $ts_r:$ts_p 的已安装 IPv4，请执行 portfwd apply"
+				bad=1
+				continue
+			fi
+			if verify_entry "$ts_l" "$ts_ip" "$ts_p"; then
+				echo "  [OK] 本机 $ts_l -> $ts_r:$ts_p（当前 IPv4: $ts_ip）"
 			else
 				echo "  [!!] 本机 $ts_l -> $ts_r:$ts_p 规则不完整"
 				bad=1
@@ -1257,6 +1401,7 @@ EOF
 	if conf_read | grep -q .; then
 		while read -r tc_l tc_r tc_p _; do
 			[ -n "${tc_l:-}" ] || continue
+			tc_r=$(current_target "$tc_l" "$tc_r" "$tc_p") || continue
 			if command -v ping >/dev/null 2>&1; then
 				probe_line "$tc_r" 5 1
 				if [ "$PR_OK" = "1" ]; then
